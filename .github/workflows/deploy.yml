@@ -1,0 +1,219 @@
+name: Healthcare Lakehouse CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+env:
+  AWS_REGION: us-east-1
+  PYTHON_VERSION: "3.12"
+  TF_VERSION: "1.7.0"
+
+jobs:
+  # ─── Lint & Unit Tests ──────────────────────────────────────────────────────
+  test:
+    name: Lint & Unit Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install pytest pytest-cov flake8 black isort
+
+      - name: Lint with flake8
+        run: flake8 src/ --max-line-length=120 --exclude=.git,__pycache__
+
+      - name: Format check with black
+        run: black --check src/
+
+      - name: Import order check
+        run: isort --check-only src/
+
+      - name: Run unit tests
+        run: |
+          pytest tests/ -v --cov=src --cov-report=xml --cov-report=term-missing
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          file: ./coverage.xml
+
+  # ─── Terraform Validate ─────────────────────────────────────────────────────
+  terraform-validate:
+    name: Terraform Validate
+    runs-on: ubuntu-latest
+    needs: test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Terraform ${{ env.TF_VERSION }}
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive terraform/
+
+      - name: Terraform Init (no backend)
+        working-directory: terraform
+        run: terraform init -backend=false
+
+      - name: Terraform Validate
+        working-directory: terraform
+        run: terraform validate
+
+  # ─── Security Scan ──────────────────────────────────────────────────────────
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    needs: test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Bandit (Python security)
+        run: |
+          pip install bandit
+          bandit -r src/ -f json -o bandit-report.json || true
+
+      - name: Run Checkov (Terraform security)
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: terraform/
+          framework: terraform
+          output_format: sarif
+          output_file_path: checkov-results.sarif
+          soft_fail: true
+
+      - name: Upload Checkov results
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: checkov-results.sarif
+
+  # ─── Deploy to Staging ──────────────────────────────────────────────────────
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: [test, terraform-validate, security-scan]
+    if: github.ref == 'refs/heads/develop' && github.event_name == 'push'
+    environment: staging
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID_STAGING }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY_STAGING }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        working-directory: terraform
+        run: terraform init
+
+      - name: Terraform Plan (Staging)
+        working-directory: terraform
+        run: |
+          terraform plan \
+            -var="environment=staging" \
+            -var="alert_email=${{ secrets.ALERT_EMAIL }}" \
+            -var="vpc_id=${{ secrets.STAGING_VPC_ID }}" \
+            -var="private_subnet_ids=${{ secrets.STAGING_PRIVATE_SUBNETS }}" \
+            -var="public_subnet_ids=${{ secrets.STAGING_PUBLIC_SUBNETS }}" \
+            -var="redshift_master_username=${{ secrets.REDSHIFT_USERNAME }}" \
+            -var="redshift_master_password=${{ secrets.REDSHIFT_PASSWORD }}" \
+            -out=staging.tfplan
+
+      - name: Terraform Apply (Staging)
+        working-directory: terraform
+        run: terraform apply staging.tfplan
+
+      - name: Upload Glue scripts to S3
+        run: |
+          aws s3 sync src/glue/ s3://healthcare-lakehouse-staging-glue-scripts-*/glue/ \
+            --server-side-encryption aws:kms
+
+      - name: Run integration tests
+        run: |
+          python -m pytest tests/integration/ -v \
+            --environment=staging \
+            -m "not slow"
+
+  # ─── Deploy to Production ───────────────────────────────────────────────────
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment: production   # requires manual approval in GitHub
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (Production)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID_PROD }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY_PROD }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        working-directory: terraform
+        run: terraform init
+
+      - name: Terraform Plan (Production)
+        working-directory: terraform
+        run: |
+          terraform plan \
+            -var="environment=prod" \
+            -var="alert_email=${{ secrets.ALERT_EMAIL }}" \
+            -var="vpc_id=${{ secrets.PROD_VPC_ID }}" \
+            -var="private_subnet_ids=${{ secrets.PROD_PRIVATE_SUBNETS }}" \
+            -var="public_subnet_ids=${{ secrets.PROD_PUBLIC_SUBNETS }}" \
+            -var="redshift_master_username=${{ secrets.REDSHIFT_USERNAME }}" \
+            -var="redshift_master_password=${{ secrets.REDSHIFT_PASSWORD }}" \
+            -var="emr_core_instance_count=5" \
+            -var="kinesis_shard_count=8" \
+            -out=prod.tfplan
+
+      - name: Terraform Apply (Production)
+        working-directory: terraform
+        run: terraform apply prod.tfplan
+
+      - name: Upload production Glue scripts
+        run: |
+          aws s3 sync src/glue/ s3://healthcare-lakehouse-prod-glue-scripts-*/glue/ \
+            --server-side-encryption aws:kms
+
+      - name: Notify Slack on success
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": "✅ *Healthcare Lakehouse* deployed to Production successfully by ${{ github.actor }}"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

@@ -1,0 +1,46 @@
+# Terraform
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+.terraform.lock.hcl
+terraform.auto.tfvars
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.eggs/
+
+# Testing
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Data — never commit PHI or synthetic patient data
+data/raw/
+data/generated/
+*.ndjson
+*.ndjson.gz
+*.parquet
+*.csv
+
+# AWS
+.aws/
+*.pem
+
+# Secrets
+.env
+.env.*
+!.env.example
+secrets/
+*.secrets
+
+# Editor
+.vscode/
+.idea/
+.DS_Store
+*.swp
